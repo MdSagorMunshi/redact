@@ -1,0 +1,29 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "redact-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CITY_LEDGER",
+        "class_name": "CityLedgerDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["CityLedgerDO"]
+    }
+  ],
+  "vars": {
+    "GITHUB_OWNER": "MdSagorMunshi",
+    "GITHUB_REPO": "redact",
+    "GITHUB_DATA_BRANCH": "ledger-data",
+    "ALLOWED_ORIGIN": "http://localhost:5173,http://127.0.0.1:5173,https://redact.pages.dev"
+  },
+  "secrets": {
+    "required": ["GITHUB_TOKEN", "HASH_PEPPER"]
+  }
+}

@@ -1,0 +1,503 @@
+/*
+ * REDACT — web/src/styles/brutalist.css
+ *
+ * Swiss-grid brutalist HUD. LOCKED PALETTE ONLY.
+ * Zero border-radius, zero glassmorphism (no backdrop-filter), zero
+ * purple/violet/indigo/magenta/cyan-neon values. Solid matte technical panels.
+ */
+
+:root {
+  /* Void & atmosphere */
+  --void: #101110;
+  --fog: #1b1d1b;
+  --deck: #161716;
+  --joint: #242624;
+
+  /* Raw concrete shades */
+  --concrete-0: #4e4d49;
+  --concrete-1: #696863;
+  --concrete-2: #817f78;
+  --concrete-3: #96938b;
+  --basalt: #232422;
+
+  /* Accents */
+  --crimson: #b3261e;
+  --sodium: #d47e28;
+
+  /* HUD inks */
+  --hud-ink: #d8d5cc;
+  --hud-muted: #767872;
+  --hud-border: #343632;
+  --hud-surface: #111211;
+
+  --mono: "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  border-radius: 0;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--void);
+  color: var(--hud-ink);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+.redact-root {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: var(--void);
+}
+
+.city-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+
+/* ------------------------------------------------------------------ *
+ * HUD overlay
+ * ------------------------------------------------------------------ */
+
+.hud-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+  user-select: none;
+}
+
+.hud-layer > * {
+  pointer-events: auto;
+}
+
+.panel {
+  background: var(--hud-surface);
+  opacity: 1;
+  border: 1px solid var(--hud-border);
+  padding: 10px 12px;
+  color: var(--hud-ink);
+}
+
+/* ------------------------------------------------------------------ *
+ * Top-left brand + stats
+ * ------------------------------------------------------------------ */
+
+.panel--tl {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  min-width: 260px;
+}
+
+.brand-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.brand-bar {
+  width: 10px;
+  background: var(--crimson);
+  flex: 0 0 auto;
+}
+
+.brand-title {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+}
+
+.brand-sub {
+  color: var(--hud-muted);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.stat-strip {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hud-border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 10.5px;
+  letter-spacing: 0.05em;
+}
+
+.stat {
+  display: inline-flex;
+  gap: 5px;
+  align-items: baseline;
+}
+
+.stat-label {
+  color: var(--hud-muted);
+}
+
+.stat-value {
+  color: var(--hud-ink);
+}
+
+.stat-value--live {
+  color: var(--hud-ink);
+}
+
+.stat-value--reconnecting {
+  color: var(--sodium);
+}
+
+.stat-value--offline {
+  color: var(--crimson);
+}
+
+/* ------------------------------------------------------------------ *
+ * Top-right action strip
+ * ------------------------------------------------------------------ */
+
+.panel--tr {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-end;
+  border: none;
+  background: transparent;
+  padding: 0;
+}
+
+.hud-row {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+  background: var(--hud-surface);
+  border: 1px solid var(--hud-border);
+  padding: 6px;
+}
+
+.btn {
+  appearance: none;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--hud-ink);
+  background: var(--void);
+  border: 1px solid var(--hud-border);
+  padding: 7px 11px;
+  cursor: pointer;
+  border-radius: 0;
+  transition: none;
+}
+
+.btn:hover {
+  border-color: var(--concrete-1);
+  color: var(--hud-ink);
+}
+
+.btn:disabled {
+  color: var(--hud-muted);
+  cursor: not-allowed;
+}
+
+.btn--accent {
+  border-color: var(--crimson);
+  color: var(--crimson);
+}
+
+.btn--active {
+  background: var(--crimson);
+  border-color: var(--crimson);
+  color: #f2efe6;
+}
+
+.btn--on {
+  border-color: var(--sodium);
+  color: var(--sodium);
+}
+
+.jump {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+
+.num-input {
+  appearance: none;
+  width: 92px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--hud-ink);
+  background: var(--void);
+  border: 1px solid var(--hud-border);
+  padding: 7px 9px;
+  border-radius: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.num-input:focus {
+  outline: none;
+  border-color: var(--crimson);
+}
+
+.num-input::placeholder {
+  color: var(--hud-muted);
+}
+
+/* ------------------------------------------------------------------ *
+ * Monument inspector
+ * ------------------------------------------------------------------ */
+
+.panel--inspector {
+  position: absolute;
+  top: 104px;
+  right: 14px;
+  width: 322px;
+  padding: 0;
+}
+
+.inspector-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--hud-border);
+}
+
+.inspector-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.inspector-close {
+  appearance: none;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--hud-muted);
+  background: transparent;
+  border: 1px solid var(--hud-border);
+  padding: 2px 7px;
+  cursor: pointer;
+}
+
+.inspector-close:hover {
+  color: var(--crimson);
+  border-color: var(--crimson);
+}
+
+.badge-row {
+  padding: 10px 12px 6px;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.badge {
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  color: var(--hud-ink);
+  border: 1px solid var(--hud-border);
+  padding: 4px 8px;
+}
+
+.badge--mine {
+  border-color: var(--crimson);
+  color: var(--crimson);
+}
+
+.kv {
+  padding: 4px 12px 10px;
+}
+
+.kv-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--hud-border);
+  font-size: 11px;
+}
+
+.kv-row:last-child {
+  border-bottom: none;
+}
+
+.kv-key {
+  color: var(--hud-muted);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.kv-val {
+  color: var(--hud-ink);
+  text-align: right;
+}
+
+.kv-val--mine {
+  color: var(--crimson);
+}
+
+.inspector-actions {
+  padding: 10px 12px;
+  border-top: 1px solid var(--hud-border);
+}
+
+.stamp {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--hud-border);
+  color: var(--hud-muted);
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+/* ------------------------------------------------------------------ *
+ * Era scrubber
+ * ------------------------------------------------------------------ */
+
+.panel--scrubber {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  border-left: none;
+  border-right: none;
+  border-bottom: none;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 9px 14px;
+}
+
+.scrubber-label {
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  color: var(--hud-ink);
+  white-space: nowrap;
+}
+
+.range {
+  flex: 1 1 auto;
+  appearance: none;
+  height: 14px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.range::-webkit-slider-runnable-track {
+  height: 4px;
+  background: var(--joint);
+  border: 1px solid var(--hud-border);
+  border-radius: 0;
+}
+
+.range::-webkit-slider-thumb {
+  appearance: none;
+  width: 10px;
+  height: 16px;
+  margin-top: -7px;
+  background: var(--crimson);
+  border-radius: 0;
+}
+
+.range::-moz-range-track {
+  height: 4px;
+  background: var(--joint);
+  border: 1px solid var(--hud-border);
+  border-radius: 0;
+}
+
+.range::-moz-range-thumb {
+  width: 10px;
+  height: 16px;
+  background: var(--crimson);
+  border: none;
+  border-radius: 0;
+}
+
+.range:disabled {
+  opacity: 0.4;
+}
+
+/* ------------------------------------------------------------------ *
+ * Redaction toast
+ * ------------------------------------------------------------------ */
+
+.toast {
+  position: absolute;
+  left: 14px;
+  bottom: 62px;
+  max-width: 460px;
+  padding: 10px 12px;
+  border-left: 3px solid var(--crimson);
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+}
+
+.toast--existing {
+  border-left-color: var(--sodium);
+}
+
+.toast-line {
+  color: var(--hud-ink);
+}
+
+.toast-link {
+  appearance: none;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  color: var(--crimson);
+  background: transparent;
+  border: 1px solid var(--crimson);
+  padding: 3px 8px;
+  cursor: pointer;
+}
+
+.hover-readout {
+  position: absolute;
+  left: 14px;
+  bottom: 34px;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--hud-muted);
+}
+
+@media (max-width: 720px) {
+  .panel--inspector {
+    top: 150px;
+    width: calc(100vw - 28px);
+    max-width: 322px;
+  }
+  .panel--tl {
+    min-width: 0;
+  }
+}
