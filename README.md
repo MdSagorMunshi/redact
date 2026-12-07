@@ -16,7 +16,7 @@ duplicates — they simply locate their existing monument.
 ```
 redact/
 ├── shared/   # Pure isomorphic TypeScript ONLY (ZERO DOM, ZERO Node, ZERO Cloudflare APIs)
-├── web/      # FRONTEND ONLY  -> Cloudflare Pages (Vite + React 19 + vanilla Three.js)
+├── web/      # FRONTEND ONLY  -> Cloudflare Workers static assets (Vite + React 19 + vanilla Three.js)
 └── worker/   # BACKEND ONLY    -> Cloudflare Workers (API + WebSocket + GitHub auto-commit)
 ```
 
@@ -102,10 +102,10 @@ With `GITHUB_TOKEN="DRY_RUN"` the Worker never contacts GitHub; the batched comm
 
 ```jsonc
 "vars": {
-  "GITHUB_OWNER": "<your-github-username>",
+  "GITHUB_OWNER": "MdSagorMunshi",
   "GITHUB_REPO": "redact",
   "GITHUB_DATA_BRANCH": "ledger-data",
-  "ALLOWED_ORIGIN": "https://<your-project>.pages.dev"
+  "ALLOWED_ORIGIN": "http://localhost:5173,http://127.0.0.1:5173,https://redact.layek.workers.dev"
 }
 ```
 
@@ -120,19 +120,28 @@ npx wrangler secret put HASH_PEPPER
 npx wrangler deploy
 ```
 
-### 4d. Connect `web/` to Cloudflare Pages
+### 4d. Deploy `web/` as Cloudflare Workers static assets
 
-- Branch: `main`
-- Root directory: `web`
-- Build command: `npm run build`
-- Output directory: `dist`
+`web/wrangler.jsonc` declares the site as a Worker serving the built SPA (`main` branch, root
+directory `web`, output directory `dist`):
+
+```jsonc
+{
+  "name": "redact",
+  "compatibility_date": "2025-07-18",
+  "assets": { "directory": "./dist", "not_found_handling": "single-page-application" }
+}
+```
 
 Set ONLY these public environment variables (no secrets — anything prefixed `VITE_` is inlined
-into the public browser bundle):
+into the public browser bundle), build, then deploy:
 
-```
-VITE_WORKER_URL=https://redact-worker.<your-subdomain>.workers.dev
-VITE_GITHUB_RAW_BASE=https://raw.githubusercontent.com/<owner>/<repo>/ledger-data/shards
+```bash
+cd web
+VITE_WORKER_URL=https://redact-worker.layek.workers.dev \
+VITE_GITHUB_RAW_BASE=https://raw.githubusercontent.com/MdSagorMunshi/redact/ledger-data/shards \
+npm run build
+npx wrangler deploy
 ```
 
 ---
@@ -153,7 +162,7 @@ VITE_GITHUB_RAW_BASE=https://raw.githubusercontent.com/<owner>/<repo>/ledger-dat
 
 | Layer | Service | Free tier |
 |---|---|---|
-| Frontend | Cloudflare Pages | static, unlimited bandwidth |
+| Frontend | Cloudflare Workers static assets | static, unlimited bandwidth |
 | API + WS | Cloudflare Workers | 100,000 requests/day |
 | State | SQLite Durable Objects | 5 GB storage, 5M reads/day, 100k writes/day |
 | Ledger | GitHub public repo (`raw.githubusercontent.com`) | served directly to browsers, `Access-Control-Allow-Origin: *` |
