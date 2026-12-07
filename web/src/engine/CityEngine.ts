@@ -22,6 +22,8 @@ import type { CameraMode } from "./CameraController";
 import { createConcreteTextures, createDeckTextures, disposeTextureSet } from "./ConcreteTextures";
 import type { ConcreteTextureSet, DeckTextureSet } from "./ConcreteTextures";
 import { MonolithBuilder } from "./MonolithBuilder";
+import { PostProcessing } from "./PostProcessing";
+import { Skyline } from "./Skyline";
 import { UrbanDeck } from "./UrbanDeck";
 
 export type { CameraMode };
@@ -51,6 +53,30 @@ const CRIMSON = 0xb3261e;
 
 const RISE_DURATION_MS = 2400;
 const HOVER_THROTTLE_MS = 60;
+const PULSE_DURATION_MS = 1500;
+const DAY_CYCLE_SECONDS = 210;
+
+/** One keyframe of the neutral, locked-palette day/night atmosphere cycle. */
+interface SkyStop {
+  t: number;
+  sun: number;
+  sunIntensity: number;
+  fog: number;
+  bg: number;
+  hemi: number;
+  exposure: number;
+}
+
+const SKY_STOPS: readonly SkyStop[] = [
+  { t: 0.0, sun: 0xc4c2b6, sunIntensity: 1.15, fog: 0x2a2c2a, bg: 0x1a1c1a, hemi: 0.72, exposure: 1.0 },
+  { t: 0.25, sun: 0xe6e8de, sunIntensity: 2.35, fog: 0x1e201e, bg: 0x131513, hemi: 0.9, exposure: 1.08 },
+  { t: 0.5, sun: 0xcaa878, sunIntensity: 1.55, fog: 0x2b2823, bg: 0x161410, hemi: 0.62, exposure: 1.02 },
+  { t: 0.75, sun: 0x8a8f92, sunIntensity: 0.55, fog: 0x15171a, bg: 0x0b0c0e, hemi: 0.34, exposure: 0.94 },
+  { t: 1.0, sun: 0xc4c2b6, sunIntensity: 1.15, fog: 0x2a2c2a, bg: 0x1a1c1a, hemi: 0.72, exposure: 1.0 },
+];
+
+/** Shared scratch for keyframe colour interpolation (single-threaded, safe). */
+const SKY_SCRATCH = new THREE.Color();
 
 interface LiveEntry {
   group: THREE.Group;
@@ -92,12 +118,49 @@ export class CityEngine {
   private readonly builder: MonolithBuilder;
   private readonly deck: UrbanDeck;
   private readonly audio: AmbientAudio;
+  private readonly skyline: Skyline;
+  private readonly post: PostProcessing;
 
   private readonly concreteTextures: ConcreteTextureSet;
   private readonly deckTextures: DeckTextureSet;
 
   private readonly sun: THREE.DirectionalLight;
   private readonly sunTarget: THREE.Object3D;
+  private readonly hemi: THREE.HemisphereLight;
+
+  // Atmosphere (mutated per-frame by the day/night cycle).
+  private readonly bgColor = new THREE.Color(VOID_COLOR);
+  private readonly fog: THREE.FogExp2;
+  private readonly skySun = new THREE.Color(SUN_COLOR);
+  private readonly skyFog = new THREE.Color(FOG_COLOR);
+  private readonly skyBg = new THREE.Color(VOID_COLOR);
+  private skySunIntensity = 2.1;
+  private skyHemi = 0.85;
+  private skyExposure = 1.05;
+  private lastSkyUpdate = -10;
+
+  // Timing + adaptive quality.
+  private elapsed = 0;
+  private reducedMotion = false;
+  private pixelRatioCap = 2;
+  private qualityTier = 2;
+  private fpsAccum = 0;
+  private fpsFrames = 0;
+
+  // Progressive assembly sweep (O(1) build-front uniform).
+  private buildFront = 1e9;
+  private buildFrom = 1e9;
+  private buildTo = 1e9;
+  private buildStart = 0;
+  private buildDuration = 1;
+  private sweepDone = false;
+
+  private readonly pulses: Array<{
+    mesh: THREE.Mesh;
+    mat: THREE.MeshBasicMaterial;
+    geo: THREE.BufferGeometry;
+    start: number;
+  }> = [];
 
   private records = new Map<number, LedgerRecord>();
   private readonly sectors = new Map<string, THREE.Group>();
@@ -112,6 +175,7 @@ export class CityEngine {
   private surveyBeam: THREE.Group | null = null;
 
   private running = false;
+  private started = false;
   private raf = 0;
   private lastTime = 0;
   private lastHover = 0;
@@ -143,8 +207,10 @@ export class CityEngine {
 
     // ---- Scene + atmosphere (spec §3) ----
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(VOID_COLOR);
-    this.scene.fog = new THREE.FogExp2(FOG_COLOR, 0.0021);
+    this.bgColor.setHex(VOID_COLOR);
+    this.scene.background = this.bgColor;
+    this.fog = new THREE.FogExp2(FOG_COLOR, 0.0021);
+    this.scene.fog = this.fog;
 
     this.camera = new THREE.PerspectiveCamera(52, 1, 0.5, 6000);
     this.camera.position.set(180, 150, 220);
@@ -168,6 +234,7 @@ export class CityEngine {
     this.scene.add(this.sun);
 
     const hemi = new THREE.HemisphereLight(HEMI_SKY, HEMI_GROUND, 0.85);
+    this.hemi = hemi;
     this.scene.add(hemi);
 
     const rim = new THREE.DirectionalLight(RIM_COLOR, 0.4);
@@ -180,9 +247,15 @@ export class CityEngine {
     this.deckTextures = createDeckTextures(anisotropy);
 
     this.builder = new MonolithBuilder({ textures: this.concreteTextures });
+    this.builder.setBuildWindow(3);
+    this.builder.setBuildFront(this.buildFront);
 
     this.deck = new UrbanDeck(this.deckTextures);
     this.scene.add(this.deck.group);
+
+    // ---- Distant skyline + post-processing chain ----
+    this.skyline = new Skyline();
+    this.scene.add(this.skyline.group);
 
     this.controller = new CameraController(this.camera, canvas, (mode) => {
       this.callbacks.onCameraModeChange?.(mode);
@@ -190,11 +263,26 @@ export class CityEngine {
 
     this.audio = new AmbientAudio();
 
+    this.reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    this.post = new PostProcessing(
+      this.renderer,
+      this.scene,
+      this.camera,
+      canvas.clientWidth || window.innerWidth,
+      canvas.clientHeight || window.innerHeight,
+    );
+    if (this.reducedMotion) this.post.haze.uniforms.uGrain.value = 0;
+
     // ---- Interaction ----
     canvas.addEventListener("pointerdown", this.handlePointerDown);
     canvas.addEventListener("pointerup", this.handlePointerUp);
     canvas.addEventListener("pointermove", this.handlePointerMove);
     window.addEventListener("resize", this.handleResize);
+    document.addEventListener("visibilitychange", this.handleVisibility);
 
     if (typeof ResizeObserver !== "undefined") {
       this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -210,6 +298,7 @@ export class CityEngine {
 
   start(): void {
     if (this.running) return;
+    this.started = true;
     this.running = true;
     this.lastTime = performance.now();
     this.raf = requestAnimationFrame(this.animate);
@@ -217,12 +306,14 @@ export class CityEngine {
 
   dispose(): void {
     this.running = false;
+    this.started = false;
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
 
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     window.removeEventListener("resize", this.handleResize);
+    document.removeEventListener("visibilitychange", this.handleVisibility);
     this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
     this.canvas.removeEventListener("pointerup", this.handlePointerUp);
     this.canvas.removeEventListener("pointermove", this.handlePointerMove);
@@ -236,6 +327,13 @@ export class CityEngine {
     this.liveGroups.clear();
     this.parcelIndex.clear();
 
+    for (const pulse of this.pulses) {
+      this.scene.remove(pulse.mesh);
+      pulse.geo.dispose();
+      pulse.mat.dispose();
+    }
+    this.pulses.length = 0;
+
     this.disposeSelectionFrame();
     this.disposeHoverFrame();
     this.disposeSurveyBeam();
@@ -244,6 +342,8 @@ export class CityEngine {
     this.audio.dispose();
     this.deck.dispose();
     this.builder.dispose();
+    this.skyline.dispose();
+    this.post.dispose();
     disposeTextureSet(this.concreteTextures);
     disposeTextureSet(this.deckTextures);
     this.renderer.dispose();
@@ -252,8 +352,11 @@ export class CityEngine {
   resize(): void {
     const width = this.canvas.clientWidth || window.innerWidth;
     const height = this.canvas.clientHeight || window.innerHeight;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const pr = Math.min(window.devicePixelRatio || 1, this.pixelRatioCap);
+    this.renderer.setPixelRatio(pr);
     this.renderer.setSize(width, height, false);
+    this.post.setPixelRatio(pr);
+    this.post.setSize(width, height);
     this.camera.aspect = height > 0 ? width / height : 1;
     this.camera.updateProjectionMatrix();
   }
@@ -290,6 +393,9 @@ export class CityEngine {
       startTime: performance.now(),
     });
 
+    // Crimson survey pulse + hydraulic thud shock when the monolith breaks ground.
+    this.spawnPulse(coords.worldX, coords.worldZ);
+    if (!this.reducedMotion) this.controller.shake(0.34);
     this.audio.triggerHydraulicThud();
   }
 
@@ -328,6 +434,7 @@ export class CityEngine {
   // -------------------------------------------------------------------------
 
   setCameraMode(mode: CameraMode): void {
+    if (mode === "CINEMA") this.ensureCinemaPath();
     this.controller.setMode(mode);
   }
 
@@ -361,12 +468,76 @@ export class CityEngine {
     const now = performance.now();
     const dt = clamp((now - this.lastTime) / 1000, 0.0001, 0.05);
     this.lastTime = now;
+    this.elapsed += dt;
 
     this.updateRise(now);
+    this.updatePulses(now);
+    this.updateBuildFront(now);
     this.controller.update(dt);
+    this.deck.updateTraffic(this.reducedMotion ? dt * 0.35 : dt);
     this.updateSun();
-    this.renderer.render(this.scene, this.camera);
+    this.updateQuality(dt);
+
+    const motionTime = this.reducedMotion ? 0 : this.elapsed;
+    this.builder.setTime(motionTime);
+    this.post.setTime(motionTime);
+
+    this.post.render(dt);
   };
+
+  /** Pause the loop while the tab is hidden; resume it (with a fresh clock) on return. */
+  private handleVisibility = (): void => {
+    if (document.hidden) {
+      if (!this.running) return;
+      this.running = false;
+      if (this.raf) cancelAnimationFrame(this.raf);
+      this.raf = 0;
+    } else if (this.started && !this.running) {
+      this.running = true;
+      this.lastTime = performance.now();
+      this.raf = requestAnimationFrame(this.animate);
+    }
+  };
+
+  // -------------------------------------------------------------------------
+  // Adaptive quality (FPS sampling)
+  // -------------------------------------------------------------------------
+
+  private updateQuality(dt: number): void {
+    this.fpsAccum += dt;
+    this.fpsFrames += 1;
+    if (this.fpsAccum < 1.5) return;
+
+    const fps = this.fpsFrames / this.fpsAccum;
+    this.fpsAccum = 0;
+    this.fpsFrames = 0;
+
+    let tier = this.qualityTier;
+    if (fps < 38 && tier > 0) tier -= 1;
+    else if (fps > 56 && tier < 2) tier += 1;
+    if (tier === this.qualityTier) return;
+
+    this.qualityTier = tier;
+    this.applyQuality();
+  }
+
+  private applyQuality(): void {
+    const tier = this.qualityTier;
+    const cap = tier >= 2 ? 2 : tier === 1 ? 1.5 : 1;
+    if (cap !== this.pixelRatioCap) {
+      this.pixelRatioCap = cap;
+      this.resize();
+    }
+    const bloom = tier >= 1;
+    if (bloom !== this.post.isBloomEnabled()) this.post.setBloomEnabled(bloom);
+
+    const mapSize = tier === 0 ? 1024 : 2048;
+    if (this.sun.shadow.mapSize.x !== mapSize) {
+      this.sun.shadow.mapSize.set(mapSize, mapSize);
+      this.sun.shadow.map?.dispose();
+      this.sun.shadow.map = null;
+    }
+  }
 
   // -------------------------------------------------------------------------
   // Sector assembly
@@ -398,8 +569,84 @@ export class CityEngine {
       this.sectors.set(key, built.group);
     }
 
+    this.startAssemblySweep();
+
     this.applySelectionFrame();
     this.applySurveyBeam();
+  }
+
+  // -------------------------------------------------------------------------
+  // Progressive assembly sweep (build-front ramp across monument ids)
+  // -------------------------------------------------------------------------
+
+  /** Sweep the build front from 0 → max monument id so the city self-assembles. */
+  private startAssemblySweep(): void {
+    let maxId = 0;
+    for (const id of this.records.keys()) if (id > maxId) maxId = id;
+    maxId += 1;
+
+    // Only the first populated build sweeps; later rebuilds just snap to built.
+    if (this.reducedMotion || this.sweepDone || this.records.size === 0) {
+      this.buildFrom = maxId;
+      this.buildTo = maxId;
+      this.buildFront = maxId;
+      this.builder.setBuildFront(maxId);
+      return;
+    }
+
+    this.sweepDone = true;
+    this.buildFrom = 0;
+    this.buildTo = maxId;
+    this.buildFront = 0;
+    this.buildStart = performance.now();
+    this.buildDuration = clamp(maxId * 14, 1600, 6400);
+    this.builder.setBuildFront(0);
+  }
+
+  private updateBuildFront(now: number): void {
+    if (this.buildFront >= this.buildTo) return;
+    const t = clamp((now - this.buildStart) / this.buildDuration, 0, 1);
+    const eased = 1 - Math.pow(1 - t, 2);
+    this.buildFront = t >= 1 ? this.buildTo : this.buildFrom + (this.buildTo - this.buildFrom) * eased;
+    this.builder.setBuildFront(this.buildFront);
+  }
+
+  // -------------------------------------------------------------------------
+  // Crimson survey pulse (spawn shockwave)
+  // -------------------------------------------------------------------------
+
+  private spawnPulse(x: number, z: number): void {
+    const geo = new THREE.RingGeometry(0.82, 1.0, 64).rotateX(-Math.PI / 2);
+    const mat = new THREE.MeshBasicMaterial({
+      color: CRIMSON,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(x, 0.3, z);
+    mesh.scale.set(4, 1, 4);
+    this.scene.add(mesh);
+    this.pulses.push({ mesh, mat, geo, start: performance.now() });
+  }
+
+  private updatePulses(now: number): void {
+    if (this.pulses.length === 0) return;
+    for (let i = this.pulses.length - 1; i >= 0; i--) {
+      const p = this.pulses[i];
+      const t = clamp((now - p.start) / PULSE_DURATION_MS, 0, 1);
+      const eased = 1 - Math.pow(1 - t, 2);
+      const r = 4 + eased * (PARCEL_SIZE * 3.4);
+      p.mesh.scale.set(r, 1, r);
+      p.mat.opacity = (1 - t) * 0.85;
+      if (t >= 1) {
+        this.scene.remove(p.mesh);
+        p.geo.dispose();
+        p.mat.dispose();
+        this.pulses.splice(i, 1);
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -428,7 +675,88 @@ export class CityEngine {
     this.controller.getTarget(this.scratch);
     this.sunTarget.position.copy(this.scratch);
     this.sunTarget.updateMatrixWorld();
-    this.sun.position.set(this.scratch.x - 220, this.scratch.y + 360, this.scratch.z - 140);
+
+    // Day/night phase in [0,1): drives sun azimuth/elevation + the atmosphere.
+    const phase = (this.elapsed / DAY_CYCLE_SECONDS) % 1;
+
+    const az = phase * Math.PI * 2;
+    const elev = 0.55 + (0.5 + 0.5 * Math.cos(phase * Math.PI * 2)) * 0.75;
+    const dist = 460;
+    const horiz = Math.cos(elev) * dist;
+    this.sun.position.set(
+      this.scratch.x + Math.cos(az) * horiz,
+      this.scratch.y + Math.sin(elev) * dist,
+      this.scratch.z + Math.sin(az) * horiz,
+    );
+
+    // Interpolate the neutral, locked-palette atmosphere keyframes.
+    const stops = SKY_STOPS;
+    let i = 0;
+    while (i < stops.length - 1 && phase > stops[i + 1].t) i++;
+    const a = stops[i];
+    const b = stops[Math.min(i + 1, stops.length - 1)];
+    const span = Math.max(1e-4, b.t - a.t);
+    const f = clamp((phase - a.t) / span, 0, 1);
+
+    this.skySun.setHex(a.sun).lerp(SKY_SCRATCH.setHex(b.sun), f);
+    this.skyFog.setHex(a.fog).lerp(SKY_SCRATCH.setHex(b.fog), f);
+    this.skyBg.setHex(a.bg).lerp(SKY_SCRATCH.setHex(b.bg), f);
+    this.skySunIntensity = a.sunIntensity + (b.sunIntensity - a.sunIntensity) * f;
+    this.skyHemi = a.hemi + (b.hemi - a.hemi) * f;
+    this.skyExposure = a.exposure + (b.exposure - a.exposure) * f;
+
+    this.sun.color.copy(this.skySun);
+    this.sun.intensity = this.skySunIntensity;
+    this.hemi.intensity = this.skyHemi;
+    this.renderer.toneMappingExposure = this.skyExposure;
+    this.fog.color.copy(this.skyFog);
+    this.bgColor.copy(this.skyBg);
+
+    // Re-tone the distant silhouette occasionally (it tracks the fog colour).
+    if (this.elapsed - this.lastSkyUpdate >= 0.6) {
+      this.lastSkyUpdate = this.elapsed;
+      this.skyline.setAtmosphere(this.skyFog.getHex());
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Cinematic auto-tour path
+  // -------------------------------------------------------------------------
+
+  /** Build a closed, inward-looking tour loop around the newest monuments. */
+  private ensureCinemaPath(): void {
+    const ids = Array.from(this.records.keys());
+    if (ids.length === 0) return;
+    ids.sort((a, b) => b - a);
+    const picks = ids.slice(0, 10);
+
+    const center = new THREE.Vector3();
+    for (const id of picks) {
+      const c = getParcelCoords(id);
+      center.add(this.scratch.set(c.worldX, 0, c.worldZ));
+    }
+    center.multiplyScalar(1 / picks.length);
+
+    let maxDist = 0;
+    for (const id of picks) {
+      const c = getParcelCoords(id);
+      maxDist = Math.max(maxDist, Math.hypot(c.worldX - center.x, c.worldZ - center.z));
+    }
+    const radius = clamp(maxDist + 240, 300, 700);
+
+    const ring = 8;
+    const points: THREE.Vector3[] = [];
+    for (let i = 0; i < ring; i++) {
+      const ang = (i / ring) * Math.PI * 2;
+      points.push(
+        new THREE.Vector3(
+          center.x + Math.cos(ang) * radius,
+          76 + Math.sin(ang * 2) * 24,
+          center.z + Math.sin(ang) * radius,
+        ),
+      );
+    }
+    this.controller.setCinemaPath(points, new THREE.Vector3(center.x, 34, center.z));
   }
 
   // -------------------------------------------------------------------------

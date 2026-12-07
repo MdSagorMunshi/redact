@@ -10,6 +10,7 @@
  */
 
 import * as THREE from "three";
+import { mulberry32 } from "@shared/binary-schema";
 import {
   BOULEVARD_EXTRA,
   CELL_STRIDE,
@@ -29,6 +30,32 @@ const JOINT_GRID_RANGE = 22;
 const BOLLARD_RANGE = 640;
 const BOLLARD_SPACING = 42;
 
+// Boulevard traffic.
+const TRAFFIC_SEED = 0x7a1f_f1c3;
+const TRAFFIC_SPAN = 620;
+const TRAFFIC_LANE_OFFSET = 6;
+const TRAFFIC_PER_LANE = 4;
+
+/** A single AI-less vehicle looping along one boulevard lane. */
+interface TrafficVehicle {
+  /** Fixed world coord of the lane (X when travelling along Z, Z when along X). */
+  lane: number;
+  /** Travel axis: 1 = along Z, 0 = along X. */
+  axis: 0 | 1;
+  /** Position along the travel axis. */
+  pos: number;
+  /** Direction of travel (+1 / -1). */
+  dir: number;
+  /** Metres per second. */
+  speed: number;
+}
+
+const QUAT_Z = new THREE.Quaternion();
+const QUAT_X = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
+const TMP_MATRIX = new THREE.Matrix4();
+const TMP_POS = new THREE.Vector3();
+const TMP_SCALE = new THREE.Vector3(1, 1, 1);
+
 /** Centerline world X/Z of the widened boulevard between grid g-1 and g (g multiple of 6). */
 function boulevardCenter(g: number): number {
   return (parcelWorldPosition(g - 1, 0).worldX + parcelWorldPosition(g, 0).worldX) / 2;
@@ -37,6 +64,9 @@ function boulevardCenter(g: number): number {
 export class UrbanDeck {
   readonly group: THREE.Group;
   private readonly disposables: Array<{ dispose(): void }> = [];
+  private readonly trafficVehicles: TrafficVehicle[] = [];
+  private trafficBodies: THREE.InstancedMesh | null = null;
+  private trafficLights: THREE.InstancedMesh | null = null;
 
   constructor(deckTextures: DeckTextureSet) {
     this.group = new THREE.Group();
@@ -46,6 +76,7 @@ export class UrbanDeck {
     this.group.add(this.buildExpansionJoints());
     this.group.add(this.buildBoulevards());
     this.group.add(this.buildBollards());
+    this.group.add(this.buildTraffic());
   }
 
   private buildBaseSlab(deckTextures: DeckTextureSet): THREE.Mesh {
@@ -190,5 +221,106 @@ export class UrbanDeck {
     for (const d of this.disposables) d.dispose();
     this.disposables.length = 0;
     this.group.clear();
+  }
+
+  /** Sodium-amber ground traffic looping along every boulevard lane (2 draw calls). */
+  private buildTraffic(): THREE.Group {
+    const group = new THREE.Group();
+    group.name = "traffic";
+
+    const rng = mulberry32(TRAFFIC_SEED);
+    const kmax = Math.floor(TRAFFIC_SPAN / (CELL_STRIDE * 6)) + 1;
+
+    const addLane = (c: number, axis: 0 | 1, offset: number, dir: number): void => {
+      for (let i = 0; i < TRAFFIC_PER_LANE; i++) {
+        const spread = (i + rng()) / TRAFFIC_PER_LANE;
+        this.trafficVehicles.push({
+          lane: c + offset,
+          axis,
+          pos: -TRAFFIC_SPAN + spread * TRAFFIC_SPAN * 2,
+          dir,
+          speed: 13 + rng() * 11,
+        });
+      }
+    };
+
+    for (let k = -kmax; k <= kmax; k++) {
+      if (k === 0) continue;
+      const c = boulevardCenter(6 * k);
+      if (Math.abs(c) > TRAFFIC_SPAN) continue;
+      // Vertical boulevard (constant X → travel along Z).
+      addLane(c, 1, -TRAFFIC_LANE_OFFSET, 1);
+      addLane(c, 1, TRAFFIC_LANE_OFFSET, -1);
+      // Horizontal boulevard (constant Z → travel along X).
+      addLane(c, 0, -TRAFFIC_LANE_OFFSET, 1);
+      addLane(c, 0, TRAFFIC_LANE_OFFSET, -1);
+    }
+
+    const count = Math.max(1, this.trafficVehicles.length);
+
+    const bodyGeo = new THREE.BoxGeometry(2.2, 1.0, 5.0).translate(0, 0.5, 0);
+    const bodyMat = new THREE.MeshStandardMaterial({
+      color: 0x1c1d1b,
+      roughness: 0.7,
+      metalness: 0.1,
+    });
+    const lightGeo = new THREE.BoxGeometry(1.9, 0.22, 4.6).translate(0, 0.72, 0);
+    const lightMat = new THREE.MeshStandardMaterial({
+      color: 0x2a1a08,
+      emissive: new THREE.Color(SODIUM),
+      emissiveIntensity: 2.4,
+      roughness: 0.5,
+      metalness: 0.0,
+    });
+
+    const bodies = new THREE.InstancedMesh(bodyGeo, bodyMat, count);
+    const lights = new THREE.InstancedMesh(lightGeo, lightMat, count);
+    for (const mesh of [bodies, lights]) {
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.frustumCulled = false;
+      group.add(mesh);
+    }
+
+    this.trafficBodies = bodies;
+    this.trafficLights = lights;
+    this.disposables.push(bodyGeo, bodyMat, lightGeo, lightMat);
+
+    this.layoutTraffic();
+    return group;
+  }
+
+  /** Rewrite every instance matrix from the current vehicle positions. */
+  private layoutTraffic(): void {
+    const bodies = this.trafficBodies;
+    const lights = this.trafficLights;
+    if (!bodies || !lights) return;
+
+    const n = this.trafficVehicles.length;
+    for (let i = 0; i < n; i++) {
+      const v = this.trafficVehicles[i];
+      if (v.axis === 1) TMP_POS.set(v.lane, 0.05, v.pos);
+      else TMP_POS.set(v.pos, 0.05, v.lane);
+      TMP_MATRIX.compose(TMP_POS, v.axis === 1 ? QUAT_Z : QUAT_X, TMP_SCALE);
+      bodies.setMatrixAt(i, TMP_MATRIX);
+      lights.setMatrixAt(i, TMP_MATRIX);
+    }
+    bodies.count = n;
+    lights.count = n;
+    bodies.instanceMatrix.needsUpdate = true;
+    lights.instanceMatrix.needsUpdate = true;
+  }
+
+  /** Advance the traffic loop; called once per frame from the engine. */
+  updateTraffic(dt: number): void {
+    if (this.trafficVehicles.length === 0) return;
+    const span = TRAFFIC_SPAN * 2;
+    for (const v of this.trafficVehicles) {
+      v.pos += v.dir * v.speed * dt;
+      if (v.pos > TRAFFIC_SPAN) v.pos -= span;
+      else if (v.pos < -TRAFFIC_SPAN) v.pos += span;
+    }
+    this.layoutTraffic();
   }
 }

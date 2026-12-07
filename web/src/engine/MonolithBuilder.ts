@@ -79,11 +79,31 @@ function octa(
   return g;
 }
 
-function addMonumentIdAttribute(geo: THREE.BufferGeometry, monumentId: number): void {
+/**
+ * Attaches the per-vertex shader attributes every bucket material depends on:
+ *   - `aMonumentId` — the owning monument id (era cull + raycast picking).
+ *   - `aBase`       — the monument's world base pivot, so the assembly sweep can
+ *                     scale a monument up about its OWN footings rather than
+ *                     collapsing it toward the world origin.
+ */
+function addMonumentAttrs(
+  geo: THREE.BufferGeometry,
+  monumentId: number,
+  baseX: number,
+  baseY: number,
+  baseZ: number,
+): void {
   const count = geo.getAttribute("position").count;
-  const arr = new Float32Array(count);
-  arr.fill(monumentId);
-  geo.setAttribute("aMonumentId", new THREE.BufferAttribute(arr, 1));
+  const ids = new Float32Array(count);
+  ids.fill(monumentId);
+  geo.setAttribute("aMonumentId", new THREE.BufferAttribute(ids, 1));
+  const base = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    base[i * 3] = baseX;
+    base[i * 3 + 1] = baseY;
+    base[i * 3 + 2] = baseZ;
+  }
+  geo.setAttribute("aBase", new THREE.BufferAttribute(base, 3));
 }
 
 export interface MonolithBuilderOptions {
@@ -96,6 +116,9 @@ export class MonolithBuilder {
   /** Index by BucketKey: 0..3 concrete shades, 4 basalt, 5 amber. */
   readonly materials: readonly THREE.MeshStandardMaterial[];
   private readonly eraUniform = { value: 1e9 };
+  private readonly timeUniform = { value: 0 };
+  private readonly buildFrontUniform = { value: 0 };
+  private readonly buildWindowUniform = { value: 2 };
 
   constructor(opts: MonolithBuilderOptions) {
     const { textures } = opts;
@@ -135,27 +158,81 @@ export class MonolithBuilder {
     });
 
     this.materials = [...concrete, basalt, amber];
-    for (const m of this.materials) this.applyEraHook(m);
+    for (let i = 0; i < this.materials.length; i++) {
+      this.applyEraHook(this.materials[i], i === AMBER);
+    }
   }
 
-  /** Installs the shared `uEraLimit` hook; a single uniform drives all buckets. */
-  private applyEraHook(material: THREE.MeshStandardMaterial): void {
-    const eraUniform = this.eraUniform;
+  /**
+   * Installs the shared shader hook every bucket material reads:
+   *   - era cull + progressive assembly sweep (single uniform each, O(1));
+   *   - for the amber emissive bucket only, `uTime`-driven sodium flicker + a
+   *     slow aviation-beacon blink keyed off the owning monument id.
+   */
+  private applyEraHook(material: THREE.MeshStandardMaterial, animateEmissive: boolean): void {
+    const era = this.eraUniform;
+    const time = this.timeUniform;
+    const front = this.buildFrontUniform;
+    const window = this.buildWindowUniform;
+
     material.onBeforeCompile = (shader) => {
-      shader.uniforms.uEraLimit = eraUniform;
+      shader.uniforms.uEraLimit = era;
+      shader.uniforms.uBuildFront = front;
+      shader.uniforms.uBuildWindow = window;
+
       shader.vertexShader =
-        "attribute float aMonumentId;\nuniform float uEraLimit;\n" + shader.vertexShader;
+        "attribute float aMonumentId;\n" +
+        "attribute vec3 aBase;\n" +
+        "uniform float uEraLimit;\n" +
+        "uniform float uBuildFront;\n" +
+        "uniform float uBuildWindow;\n" +
+        "varying float vMonumentId;\n" +
+        shader.vertexShader;
       shader.vertexShader = shader.vertexShader.replace(
         "#include <begin_vertex>",
-        "#include <begin_vertex>\n  transformed *= step(aMonumentId, uEraLimit);",
+        "#include <begin_vertex>\n" +
+          "  float vAlive = step(aMonumentId, uEraLimit);\n" +
+          "  float vBuild = smoothstep(aMonumentId - uBuildWindow, aMonumentId, uBuildFront);\n" +
+          "  float vVis = vAlive * clamp(vBuild, 0.0, 1.0);\n" +
+          "  transformed = aBase + (transformed - aBase) * vVis;\n" +
+          "  vMonumentId = aMonumentId;",
       );
+
+      if (animateEmissive) {
+        shader.uniforms.uTime = time;
+        shader.fragmentShader =
+          "uniform float uTime;\nvarying float vMonumentId;\n" + shader.fragmentShader;
+        shader.fragmentShader = shader.fragmentShader.replace(
+          "#include <emissivemap_fragment>",
+          "#include <emissivemap_fragment>\n" +
+            "  float vFlick = 0.84 + 0.16 * sin(uTime * 2.3 + vMonumentId * 0.7);\n" +
+            "  float vBlink = pow(max(0.0, sin(uTime * 1.1 + vMonumentId * 0.31)), 12.0);\n" +
+            "  totalEmissiveRadiance *= vFlick + vBlink * 0.85;",
+        );
+      }
     };
-    material.customProgramCacheKey = () => "redact-era-v1";
+    material.customProgramCacheKey = () =>
+      animateEmissive ? "redact-era-amber-v2" : "redact-era-v2";
   }
 
   /** O(1) era scrub: every bucket material reads the same uniform object. */
   setEraLimit(limit: number): void {
     this.eraUniform.value = Math.max(0, limit);
+  }
+
+  /** Global animation clock driving the sodium flicker / beacon blink. */
+  setTime(seconds: number): void {
+    this.timeUniform.value = seconds;
+  }
+
+  /** Animated build-front (in monument-id units) for the assembly sweep. */
+  setBuildFront(front: number): void {
+    this.buildFrontUniform.value = front;
+  }
+
+  /** Width of the assembly fade band, in monument-id units. */
+  setBuildWindow(window: number): void {
+    this.buildWindowUniform.value = Math.max(0.5, window);
   }
 
   // -------------------------------------------------------------------------
@@ -172,7 +249,7 @@ export class MonolithBuilder {
       const parts = this.buildParts(rec);
       for (const p of parts) {
         p.geo.translate(coords.worldX, 0, coords.worldZ);
-        addMonumentIdAttribute(p.geo, rec.monumentId);
+        addMonumentAttrs(p.geo, rec.monumentId, coords.worldX, 0, coords.worldZ);
         buckets[p.bucket].push(p.geo);
       }
     }
@@ -202,6 +279,9 @@ export class MonolithBuilder {
     group.userData.monumentId = record.monumentId;
     const parts = this.buildParts(record);
     for (const p of parts) {
+      // Live risers animate via their own group transform, so they carry the
+      // neutral attributes: id 0 (immune to the era cull) and a zero pivot.
+      addMonumentAttrs(p.geo, 0, 0, 0, 0);
       const mesh = new THREE.Mesh(p.geo, this.materials[p.bucket]);
       mesh.castShadow = p.bucket !== AMBER;
       mesh.receiveShadow = true;

@@ -25,7 +25,7 @@ export interface TopHudProps {
   onToggleAudio: () => void;
 }
 
-const MODES: readonly CameraMode[] = ["ORBIT", "FLY", "WALK"];
+const MODES: readonly CameraMode[] = ["ORBIT", "FLY", "WALK", "CINEMA"];
 
 function formatLedgerId(id: number): string {
   const s = Math.max(0, Math.floor(id)).toString().padStart(6, "0");

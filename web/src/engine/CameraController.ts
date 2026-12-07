@@ -1,18 +1,23 @@
 /**
  * REDACT — web/src/engine/CameraController.ts
  *
- * Imperative camera rig with three navigation modes and a smooth fly-to:
- *   - ORBIT: damped spherical orbit, zoom 18m..650m, ground clamp y >= 3m.
- *   - FLY:   WASD free drone + Q/E up/down, Shift 2.5x boost, drag mouse look.
- *   - WALK:  street-level perspective locked to y = 1.7m eye height.
- *   - flyTo: easeInOutCubic interpolation over 1.4s to a 3/4 architectural angle.
+ * Imperative camera rig with four navigation modes and a smooth fly-to:
+ *   - ORBIT:  damped spherical orbit, zoom 18m..650m, ground clamp y >= 3m.
+ *   - FLY:    WASD free drone + Q/E up/down, Shift 2.5x boost, drag mouse look.
+ *   - WALK:   street-level perspective locked to y = 1.7m eye height.
+ *   - CINEMA: hands-off auto-tour drifting along an arc-length Catmull-Rom
+ *             spline through the newest monuments, always looking inward.
+ *   - flyTo:  easeInOutCubic interpolation over 1.4s to a 3/4 architectural angle.
+ *
+ * Also owns the speed-reactive FOV (FLY) and an impulse-based camera shake the
+ * engine fires on every hydraulic monolith rise.
  *
  * No React, no OrbitControls dependency — fully deterministic and disposable.
  */
 
 import * as THREE from "three";
 
-export type CameraMode = "ORBIT" | "FLY" | "WALK";
+export type CameraMode = "ORBIT" | "FLY" | "WALK" | "CINEMA";
 
 const MIN_DISTANCE = 18;
 const MAX_DISTANCE = 650;
@@ -23,6 +28,10 @@ const FLY_SPEED = 42;
 const WALK_SPEED = 13;
 const BOOST = 2.5;
 const DAMP = 8;
+const BASE_FOV = 52;
+const FLY_FOV_BOOST = 12;
+const WALK_FOV_BOOST = 4;
+const SHAKE_DECAY = 0.8;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -81,6 +90,15 @@ export class CameraController {
   private readonly flyToTarget = new THREE.Vector3();
   private readonly lookTarget = new THREE.Vector3(0, 18, 0);
 
+  // Cinema state (hands-off auto-tour along a closed Catmull-Rom spline).
+  private cinemaCurve: THREE.CatmullRomCurve3 | null = null;
+  private cinemaT = 0;
+  private cinemaSpeed = 92; // world metres per second along the spline
+  private readonly cinemaLook = new THREE.Vector3(0, 30, 0);
+
+  // Impulse-based camera shake (hydraulic rises, impacts).
+  private shakeAmount = 0;
+
   // Scratch.
   private readonly tmpA = new THREE.Vector3();
   private readonly tmpB = new THREE.Vector3();
@@ -132,6 +150,7 @@ export class CameraController {
   getTarget(out: THREE.Vector3): THREE.Vector3 {
     if (this.flying) return out.copy(this.lookTarget);
     if (this.mode === "ORBIT") return out.copy(this.target);
+    if (this.mode === "CINEMA") return out.copy(this.cinemaLook);
     this.camera.getWorldDirection(this.tmpA);
     return out.copy(this.camera.position).addScaledVector(this.tmpA, 40);
   }
@@ -147,17 +166,39 @@ export class CameraController {
     this.flyToTarget.copy(target);
   }
 
+  /**
+   * Define (or clear) the closed Catmull-Rom auto-tour path used by CINEMA.
+   * The camera always looks at `lookAt`, so the tour reads as a slow inward
+   * drift around the city rather than a free-floating fly-through.
+   */
+  setCinemaPath(points: THREE.Vector3[], lookAt?: THREE.Vector3): void {
+    if (points.length >= 2) {
+      const curve = new THREE.CatmullRomCurve3(points, true, "catmullrom", 0.5);
+      curve.arcLengthDivisions = 400;
+      this.cinemaCurve = curve;
+      this.cinemaT = 0;
+    } else {
+      this.cinemaCurve = null;
+    }
+    if (lookAt) this.cinemaLook.copy(lookAt);
+  }
+
+  /** Fire a decaying positional + rotational impulse (hydraulic rise, impact). */
+  shake(amount: number): void {
+    this.shakeAmount = clamp(this.shakeAmount + amount, 0, 1.2);
+  }
+
   update(dt: number): void {
     if (this.flying) {
       this.updateFlyTo(dt);
-      return;
-    }
-
-    if (this.mode === "ORBIT") {
+    } else if (this.mode === "CINEMA") {
+      this.updateCinema(dt);
+    } else if (this.mode === "ORBIT") {
       this.updateOrbit(dt);
     } else {
       this.updateFreeMove(dt);
     }
+    this.applyShake(dt);
   }
 
   dispose(): void {
@@ -195,8 +236,9 @@ export class CameraController {
     this.tmpEuler.set(this.pitch, this.yaw, 0);
     this.camera.quaternion.setFromEuler(this.tmpEuler);
 
+    const walk = this.mode === "WALK";
     const boosted = this.keys.has("ShiftLeft") || this.keys.has("ShiftRight");
-    const base = this.mode === "WALK" ? WALK_SPEED : FLY_SPEED;
+    const base = walk ? WALK_SPEED : FLY_SPEED;
     const step = base * (boosted ? BOOST : 1) * dt;
 
     this.camera.getWorldDirection(this.tmpA); // forward
@@ -204,8 +246,9 @@ export class CameraController {
 
     const fwd = (this.keys.has("KeyW") ? 1 : 0) - (this.keys.has("KeyS") ? 1 : 0);
     const strafe = (this.keys.has("KeyD") ? 1 : 0) - (this.keys.has("KeyA") ? 1 : 0);
+    const vert = walk ? 0 : (this.keys.has("KeyE") ? 1 : 0) - (this.keys.has("KeyQ") ? 1 : 0);
 
-    if (this.mode === "WALK") {
+    if (walk) {
       this.tmpA.y = 0;
       this.tmpA.normalize();
       this.tmpB.y = 0;
@@ -214,12 +257,58 @@ export class CameraController {
       this.camera.position.addScaledVector(this.tmpB, strafe * step);
       this.camera.position.y = WALK_EYE_HEIGHT;
     } else {
-      const vert = (this.keys.has("KeyE") ? 1 : 0) - (this.keys.has("KeyQ") ? 1 : 0);
       this.camera.position.addScaledVector(this.tmpA, fwd * step);
       this.camera.position.addScaledVector(this.tmpB, strafe * step);
       this.camera.position.y += vert * step;
       if (this.camera.position.y < FLY_GROUND_MIN) this.camera.position.y = FLY_GROUND_MIN;
     }
+
+    // Speed-reactive FOV: the frame widens with planar velocity, then eases back.
+    const speed = (Math.hypot(fwd, strafe) * base * (boosted ? BOOST : 1));
+    const k = clamp(speed / (base * BOOST), 0, 1);
+    this.applyFov(BASE_FOV + (walk ? WALK_FOV_BOOST : FLY_FOV_BOOST) * k, dt);
+  }
+
+  /** Hands-off cinematic auto-tour along the supplied closed spline. */
+  private updateCinema(dt: number): void {
+    const curve = this.cinemaCurve;
+    if (!curve) {
+      // No path supplied yet — degrade to a slow orbit drift rather than freezing.
+      this.desiredTheta += dt * 0.06;
+      this.updateOrbit(dt);
+      this.applyFov(BASE_FOV, dt);
+      return;
+    }
+    const length = Math.max(1, curve.getLength());
+    this.cinemaT = (this.cinemaT + (this.cinemaSpeed * dt) / length) % 1;
+    curve.getPointAt(this.cinemaT, this.camera.position);
+    this.lookTarget.copy(this.cinemaLook);
+    this.camera.lookAt(this.cinemaLook);
+    this.applyFov(BASE_FOV + 3, dt);
+  }
+
+  /** Ease the vertical FOV toward a target so speed reads as a subtle rush. */
+  private applyFov(target: number, dt: number): void {
+    const fov = this.camera.fov + (target - this.camera.fov) * Math.min(1, dt * 5);
+    if (Math.abs(fov - this.camera.fov) > 0.002) {
+      this.camera.fov = fov;
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  /** Apply and decay the impulse shake on top of whatever pose was just solved. */
+  private applyShake(dt: number): void {
+    if (this.shakeAmount <= 0.0005) {
+      this.shakeAmount = 0;
+      return;
+    }
+    const a = this.shakeAmount;
+    const t = performance.now() * 0.001;
+    this.camera.position.x += Math.sin(t * 43.7) * a * 0.55;
+    this.camera.position.y += Math.sin(t * 61.3 + 1.7) * a * 0.55;
+    this.camera.position.z += Math.sin(t * 37.1 + 3.1) * a * 0.4;
+    this.camera.rotateZ(Math.sin(t * 29.3) * a * 0.012);
+    this.shakeAmount = Math.max(0, a - dt * SHAKE_DECAY);
   }
 
   private updateFlyTo(dt: number): void {
@@ -297,6 +386,8 @@ export class CameraController {
     const dy = e.clientY - this.lastY;
     this.lastX = e.clientX;
     this.lastY = e.clientY;
+
+    if (this.mode === "CINEMA") return; // the auto-tour ignores look input
 
     if (this.mode === "ORBIT") {
       if (this.dragButton === 0) {
