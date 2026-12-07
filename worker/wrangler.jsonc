@@ -21,7 +21,7 @@
     "GITHUB_OWNER": "MdSagorMunshi",
     "GITHUB_REPO": "redact",
     "GITHUB_DATA_BRANCH": "ledger-data",
-    "ALLOWED_ORIGIN": "http://localhost:5173,http://127.0.0.1:5173,https://redact.pages.dev"
+    "ALLOWED_ORIGIN": "http://localhost:5173,http://127.0.0.1:5173,https://redact.layek.workers.dev"
   },
   "secrets": {
     "required": ["GITHUB_TOKEN", "HASH_PEPPER"]
